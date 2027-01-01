@@ -224,7 +224,7 @@ int main(void) {
       double dt = fmin(n - last, .05); last = n; moving = !step(&s, at, dt); vis = want ? fmin(1, vis + dt * 6) : fmax(0, vis - dt * 4);
       Blob h = blob(s.head + s.give, HEAD_SIZE, s.give, 1 + HEAD_STRETCH * fmin(cabs(s.give) / HEAD_GIVE, 1));
       Blob t = blob(s.tail, TAIL_SIZE, s.v, 1 + TAIL_STRETCH * cabs(s.v) / (cabs(s.v) + 900));
-      for (Out *o = outs; o; o = o->next) moving |= !draw(o, h, t, smooth(0, 1, vis));
+      for (Out *o = outs; o; o = o->next) moving |= !draw(o, h, t, OPACITY * smooth(0, 1, vis));
       moving |= vis != want;
     }
     while (wl_display_prepare_read(wl)) wl_display_dispatch_pending(wl);

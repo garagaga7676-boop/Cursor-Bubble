@@ -26,7 +26,7 @@ hl.on("hyprland.start", function () hl.exec_cmd(os.getenv("HOME") .. "/.local/bi
 
 ## Settings
 
-Everything is in [`config.h`](config.h), with a comment on each value: colors and sizes, how bouncy the head is,
+Everything is in [`config.h`](config.h), with a comment on each value: colors, transparency and sizes, how bouncy the head is,
 gravity, how long the tail circles, and more. After a change:
 
     make restart        # builds, installs, and replaces the running bubble

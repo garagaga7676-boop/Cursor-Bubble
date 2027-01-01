@@ -4,6 +4,7 @@
 // ------------------------------------------------------------ Look
 #define HEAD_COLOR  0xdcbc8c  // color of the ring on the cursor, as 0xRRGGBB
 #define TAIL_COLOR  0xdcbc8c  // color of the ring that follows; if it differs, the two blend where they melt together
+#define OPACITY         0.6   // how see-through the rings are: 1 = solid, 0.5 = half transparent, 0 = invisible
 #define HEAD_SIZE      17.0   // radius of the head
 #define TAIL_SIZE      14.0   // radius of the tail
 #define LINE            2.4   // thickness of the outline
