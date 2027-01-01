@@ -11,7 +11,7 @@
 #define TAIL_STRETCH    0.26  // how long the tail gets when it flies fast; 0 = always round
 
 // ------------------------------------------------------------ Head
-#define BOUNCE          1.00  // 0 = solid, 1 = trampoline: how far the head bulges and wobbles when the tail hits it
+#define BOUNCE          0.25  // 0 = solid, 1 = trampoline: how far the head bulges and wobbles when the tail hits it
 #define FOLLOW         26.0   // how tightly the head sticks to the cursor; lower = lazier
 
 // ------------------------------------------------------------ Tail in flight
