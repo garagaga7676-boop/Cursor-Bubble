@@ -1,8 +1,9 @@
 // A liquid bubble around the mouse cursor (Hyprland).
 //   cursor-bubble                                  run
 //   cursor-bubble --demo <seconds>                 follow a made-up cursor path, print frame timing
-//   cursor-bubble --shot <file.ppm> <lx ly tx ty>  draw one 256x256 picture with the blobs there
-// One blob sits on the cursor, a smaller one trails behind; they melt together when close.
+// The head sits on the cursor and pulls the tail in with gravity. The tail keeps its momentum, so it
+// speeds up on the way in, or swings around if it comes in sideways. The head is a trampoline:
+// it only catches the tail once it is past the middle, bulges out on that side and springs back.
 // It draws only while something moves. Over a fullscreen window it shows only while the mouse
 // moves, so it never sits on a video, and over a fullscreen game it stays away completely.
 // The CPU draws the few pixels involved: on battery the graphics chip is too slow to do
@@ -30,18 +31,35 @@
 #include "xdgout.h"
 
 // ---------------------------------------------------------------- the look (sizes in screen pixels before scaling)
-#define LEAD_R     17.0f   // blob on the cursor
-#define TAIL_R     14.0f   // blob that trails behind
+#define LEAD_R     17.0f   // head, on the cursor
+#define TAIL_R     14.0f   // tail
 #define MELT       26.0f   // how eagerly they flow together
 #define LINE        2.4f   // thickness of the outline
-#define LEAD_SPEED 26.0    // share of the remaining distance covered per second, as a rate
-#define TAIL_SPEED  3.5
-static const float LEAD_RGB[3] = {.863f, .737f, .549f};   // dcbc8c, the desktop's gold
-static const float TAIL_RGB[3] = {.984f, .953f, .894f};   // fbf3e4, warm white
+static const float RGB[3] = {.863f, .737f, .549f};   // dcbc8c, the desktop's gold
+
+// ---------------------------------------------------------------- the physics (pixels and seconds)
+#define HEAD_SPEED  26.0   // how tightly the head follows the cursor
+#define GRAVITY   4200.0   // pull of the head on the tail
+#define GRAVITY_NEAR 0.6   // how much stronger it gets close by
+#define CORE        12.0   // softens the pull at the very middle
+#define AIR          0.15  // loss of linear speed in flight, per second
+#define SPIN_LOSS    3.5   // loss of angular speed in flight, per second; lower = longer orbits
+#define REACH       46.0   // distance at which the two let go of each other
+#define TENSION  15000.0   // surface tension while they touch; a flick harder than this tears the tail off
+#define CATCH       70.0   // how hard the trampoline brakes the tail
+#define RUB          7.0   // the same for sideways motion inside the head
+#define TAIL_MASS    0.60  // how much of a hit the head feels
+#define HEAD_SPRING 30.0   // the head springs back this fast...
+#define HEAD_DAMP    0.24  // ...and wobbles this little (1 = not at all)
+#define HEAD_GIVE   26.0   // the furthest it bulges
+#define SETTLE       3.0   // wobbles smaller than about this many pixels die out quickly, so the screen can rest
+#define STEP     (1/1000.)
 
 typedef struct { double x, y; } P;
 typedef struct { int x0, y0, x1, y1; } Box;   // y counts down from the top
 typedef struct { Box b[2]; } Ink;            // one box per blob, or a single one when they touch
+typedef struct { P c; float r, ux, uy, k; } Blob;   // a circle stretched k times along the direction u, same area
+typedef struct { P head, tail, v, give, gv; double linear, angular; } Sim;   // give: how far the head is pushed off the cursor
 
 static void die(const char *m) { fprintf(stderr, "cursor-bubble: %s\n", m); exit(1); }
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
@@ -60,31 +78,78 @@ static Box around(P c, double r, double px, int w, int h) {
   if (b.y1 > h) b.y1 = h;
   return empty(b) ? (Box){0, 0, 0, 0} : b;
 }
+static double smooth(double a, double b, double x) { x = (x - a) / (b - a); x = x < 0 ? 0 : x > 1 ? 1 : x; return x * x * (3 - 2 * x); }
+
+// Moves everything forward by dt. Returns 1 when it has come to rest.
+static int step(Sim *s, P at, double dt) {
+  int n = (int)ceil(dt / STEP); double h = dt / (n ? n : 1);
+  for (int i = 0; i < n; i++) {
+    P hv = {(at.x - s->head.x) * HEAD_SPEED, (at.y - s->head.y) * HEAD_SPEED};
+    s->head.x += hv.x * h; s->head.y += hv.y * h;
+    double dx = s->tail.x - s->head.x - s->give.x, dy = s->tail.y - s->head.y - s->give.y, r = hypot(dx, dy);
+    double ux = r > 1e-6 ? dx / r : 1, uy = r > 1e-6 ? dy / r : 0;             // outward, and sideways is (-uy, ux)
+    double out = s->v.x * ux + s->v.y * uy, side = s->v.y * ux - s->v.x * uy;   // the two speeds: linear, and angular times r
+    double touch = 1 - smooth(REACH * .72, REACH, r);
+    // Did the tail run into the head (1), or does the head run away from the tail (0)?
+    double rx = s->v.x - hv.x - s->gv.x, ry = s->v.y - hv.y - s->gv.y, rout = rx * ux + ry * uy, rside = ry * ux - rx * uy;
+    double vt = hypot(s->v.x, s->v.y), vh = hypot(hv.x, hv.y), hit = touch * smooth(.55, 1.05, (vt + 20) / (vh + 20));
+    double g = hypot(s->give.x, s->give.y), e = (r * r + g * g + (rx * rx + ry * ry + s->gv.x * s->gv.x + s->gv.y * s->gv.y) / 900) / (SETTLE * SETTLE), calm = hit / (1 + e * e);
+    // Flight: gravity, and next to no drag. Touching: surface tension as well.
+    double pull = GRAVITY * r / sqrt(r * r + CORE * CORE) * (1 + GRAVITY_NEAR * 90 / (90 + r)) + TENSION * (.25 * touch + .75 * hit) * r / sqrt(r * r + 625);
+    double aout = -pull - AIR * out, aside = -SPIN_LOSS * (1 - touch) * side;
+    // Trampoline: it lets the tail in freely and catches it only on the way out, on the far side.
+    double brake = CATCH * hit * fmax(rout, 0) + 30 * calm * rout, rub = (RUB + 30 * calm) * hit * rside; aout -= brake; aside -= rub;
+    double ax = aout * ux - aside * uy, ay = aout * uy + aside * ux;
+    s->v.x += ax * h; s->v.y += ay * h; s->tail.x += s->v.x * h; s->tail.y += s->v.y * h;
+    // The head takes the hit and wobbles back; the spring stiffens toward its limit.
+    double k = HEAD_SPRING * HEAD_SPRING * (1 + 3 * (g / HEAD_GIVE) * (g / HEAD_GIVE)), c = 2 * (HEAD_DAMP + .6 * calm) * HEAD_SPRING;
+    s->gv.x += (TAIL_MASS * (brake * ux - rub * uy) - k * s->give.x - c * s->gv.x) * h; s->gv.y += (TAIL_MASS * (brake * uy + rub * ux) - k * s->give.y - c * s->gv.y) * h;
+    s->give.x += s->gv.x * h; s->give.y += s->gv.y * h;
+    s->linear = out; s->angular = side / fmax(r, 1);
+  }
+  int still = hypot(at.x - s->head.x, at.y - s->head.y) < .05 && hypot(at.x - s->tail.x, at.y - s->tail.y) < .12 && hypot(s->give.x, s->give.y) < .1 &&
+              hypot(s->v.x, s->v.y) < 4 && hypot(s->gv.x, s->gv.y) < 4;
+  if (still) { Sim rest = {.head = at, .tail = at}; *s = rest; }
+  return still;
+}
+// The head stretches toward where it was hit, the tail stretches along its flight.
+static Blob headBlob(const Sim *s) {
+  double g = hypot(s->give.x, s->give.y); P c = {s->head.x + s->give.x, s->head.y + s->give.y};
+  return (Blob){c, LEAD_R, g > 1e-4 ? s->give.x / g : 1, g > 1e-4 ? s->give.y / g : 0, 1 + .30 * fmin(g / HEAD_GIVE, 1)};
+}
+static Blob tailBlob(const Sim *s) {
+  double v = hypot(s->v.x, s->v.y); return (Blob){s->tail, TAIL_R, v > 1e-4 ? s->v.x / v : 1, v > 1e-4 ? s->v.y / v : 0, 1 + .26 * v / (v + 900)};
+}
+
 // The pixels the blobs can touch. Two small boxes instead of one big one, so Hyprland has little to redo behind them.
-static Ink bounds(P l, P t, double px, int w, int h) {
-  double m = MELT / 4 + LINE + 2; Ink i = {{around(l, LEAD_R + m, px, w, h), around(t, TAIL_R + m, px, w, h)}}; Box a = i.b[0], b = i.b[1];
+static Ink bounds(Blob l, Blob t, double px, int w, int h) {
+  double m = MELT / 4 + LINE + 2; Ink i = {{around(l.c, l.r * l.k + m, px, w, h), around(t.c, t.r * t.k + m, px, w, h)}}; Box a = i.b[0], b = i.b[1];
   if (!empty(a) && !empty(b) && a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1) i = (Ink){{join(a, b), {0, 0, 0, 0}}};
   return i;
 }
-static float clampf(float v) { return v < 0 ? 0 : v > 1 ? 1 : v; }
 static void wipe(uint32_t *px, int w, Ink ink) {
   for (int i = 0; i < 2; i++) for (int y = ink.b[i].y0; y < ink.b[i].y1; y++) memset(px + (size_t)y * w + ink.b[i].x0, 0, (ink.b[i].x1 - ink.b[i].x0) * 4);
 }
-static void paint(uint32_t *px, int w, Ink ink, P l, P t, double scale, float alpha) {
-  float s = 1 / scale, e = .6f * s;
-  for (int i = 0; i < 2; i++) for (int y = ink.b[i].y0; y < ink.b[i].y1; y++) {
-    uint32_t *row = px + (size_t)y * w; float ly = (y + .5f) * s - (float)l.y, ty = (y + .5f) * s - (float)t.y;
-    for (int x = ink.b[i].x0; x < ink.b[i].x1; x++) {
-      float lx = (x + .5f) * s - (float)l.x, tx = (x + .5f) * s - (float)t.x;
-      float a = sqrtf(lx * lx + ly * ly) - LEAD_R, b = sqrtf(tx * tx + ty * ty) - TAIL_R;   // distance to each blob's edge
-      float h = fmaxf(MELT - fabsf(a - b), 0) / MELT, d = fminf(a, b) - h * h * MELT * .25f;   // melted together
-      float c = clampf((fabsf(d) - LINE * .5f + e) / (2 * e)), m = clampf(.5f + .5f * (a - b) / MELT);
-      c = 1 - c * c * (3 - 2 * c); m = m * m * (3 - 2 * m); c *= 255 * alpha;
-      uint32_t A = c + .5f, R = (LEAD_RGB[0] + (TAIL_RGB[0] - LEAD_RGB[0]) * m) * c + .5f;
-      uint32_t G = (LEAD_RGB[1] + (TAIL_RGB[1] - LEAD_RGB[1]) * m) * c + .5f, B = (LEAD_RGB[2] + (TAIL_RGB[2] - LEAD_RGB[2]) * m) * c + .5f;
-      row[x] = A << 24 | R << 16 | G << 8 | B;
-    }
+// Plain arithmetic without branches, so the compiler can do 4 or 8 pixels at once.
+__attribute__((target_clones("avx2,fma", "default")))
+static void row(uint32_t *restrict out, int n, float x0, float y, float s, Blob l, Blob t, float ly, float lx, float ty, float tx, float alpha) {
+  float la = 1 / (l.r * l.k), lb = l.k / l.r, ta = 1 / (t.r * t.k), tb = t.k / t.r, e = 1 / (1.2f * s);
+  float A0 = 255 * alpha, R0 = RGB[0] * A0, G0 = RGB[1] * A0, B0 = RGB[2] * A0; ly = y - ly; ty = y - ty;
+  for (int i = 0; i < n; i++) {
+    float x = x0 + i * s, ax = x - lx, bx = x - tx;
+    // Distance to each stretched circle's outline.
+    float u = (ax * l.ux + ly * l.uy) * la, v = (ly * l.ux - ax * l.uy) * lb, k = sqrtf(u * u + v * v), a = (k - 1) * (k + 1e-6f) / (sqrtf(u * u * la * la + v * v * lb * lb) + 1e-6f * la);
+    float p = (bx * t.ux + ty * t.uy) * ta, q = (ty * t.ux - bx * t.uy) * tb, m = sqrtf(p * p + q * q), b = (m - 1) * (m + 1e-6f) / (sqrtf(p * p * ta * ta + q * q * tb * tb) + 1e-6f * ta);
+    float h = MELT - fabsf(a - b); h = h > 0 ? h * (1 / MELT) : 0;
+    float d = fabsf((a < b ? a : b) - h * h * (MELT * .25f));   // melted together
+    float c = (d - LINE * .5f) * e + .5f; c = c > 0 ? c : 0; c = c < 1 ? c : 1; c = 1 - c * c * (3 - 2 * c);
+    out[i] = (uint32_t)(int)(A0 * c + .5f) << 24 | (uint32_t)(int)(R0 * c + .5f) << 16 | (uint32_t)(int)(G0 * c + .5f) << 8 | (uint32_t)(int)(B0 * c + .5f);
   }
+}
+static void paint(uint32_t *px, int w, Ink ink, Blob l, Blob t, double scale, float alpha) {
+  float s = 1 / scale;
+  for (int i = 0; i < 2; i++) for (int y = ink.b[i].y0; y < ink.b[i].y1; y++)
+    row(px + (size_t)y * w + ink.b[i].x0, ink.b[i].x1 - ink.b[i].x0, (ink.b[i].x0 + .5f) * s, (y + .5f) * s, s, l, t, l.c.y, l.c.x, t.c.y, t.c.x, alpha);
 }
 
 // ---------------------------------------------------------------- Hyprland
@@ -177,10 +242,10 @@ static void fbLost(void *d, struct wp_presentation_feedback *f) { lost++; wp_pre
 static const struct wp_presentation_feedback_listener fbL = {fbSync, fbShown, fbLost};
 
 // Returns 0 if it has to be tried again.
-static int draw(Out *o, P lead, P tail, float alpha) {
+static int draw(Out *o, Blob l, Blob t, float alpha) {
   if (!o->w || !o->h || !o->mw) return 0;
   int pw = o->turned ? o->mh : o->mw, ph = o->turned ? o->mw : o->mh;
-  double px = (double)pw / o->w; P l = {lead.x - o->lx, lead.y - o->ly}, t = {tail.x - o->lx, tail.y - o->ly};
+  double px = (double)pw / o->w; l.c.x -= o->lx; l.c.y -= o->ly; t.c.x -= o->lx; t.c.y -= o->ly;
   Ink ink = bounds(l, t, px, pw, ph); Box *was = o->last.b;
   if (o->shown && empty(ink.b[0]) && empty(ink.b[1]) && empty(was[0]) && empty(was[1])) return 1;   // nothing here, nothing to wipe
   if (pw != o->pw || ph != o->ph) { drop(o); o->pw = pw; o->ph = ph; o->shown = 0; }
@@ -235,18 +300,9 @@ static void del(void *d, struct wl_registry *r, uint32_t id) {
 static const struct wl_registry_listener regL = {add, del};
 static void onsig(int s) { stop = 1; }
 
-static int shot(char **a) {
-  enum { S = 256 }; static uint32_t px[S * S]; P l = {atof(a[1]), atof(a[2])}, t = {atof(a[3]), atof(a[4])};
-  paint(px, S, bounds(l, t, 1.5, S, S), l, t, 1.5, 1);
-  FILE *o = fopen(a[0], "wb"); if (!o) die("cannot write"); fprintf(o, "P6\n%d %d\n255\n", S, S);
-  for (int i = 0; i < S * S; i++) { unsigned char c[3] = {px[i] >> 16, px[i] >> 8, px[i]}; fwrite(c, 1, 3, o); }
-  fclose(o); return 0;
-}
-
 int main(int argc, char **argv) {
-  if (argc == 7 && !strcmp(argv[1], "--shot")) return shot(argv + 2);
   if (argc == 3 && !strcmp(argv[1], "--demo")) demo = atof(argv[2]);
-  else if (argc != 1) die("usage: cursor-bubble [--demo <seconds> | --shot <file.ppm> <lx> <ly> <tx> <ty>]");
+  else if (argc != 1) die("usage: cursor-bubble [--demo <seconds>]");
   char lock[256]; snprintf(lock, sizeof lock, "%s/cursor-bubble.lock", getenv("XDG_RUNTIME_DIR") ?: "/tmp");
   int lk = open(lock, O_CREAT | O_RDWR | O_CLOEXEC, 0600); if (lk >= 0 && flock(lk, LOCK_EX | LOCK_NB)) die("already running");
   signal(SIGTERM, onsig); signal(SIGINT, onsig); signal(SIGPIPE, SIG_IGN);
@@ -257,8 +313,8 @@ int main(int argc, char **argv) {
   if (idler && seat) ext_idle_notification_v1_add_listener(ext_idle_notifier_v1_get_input_idle_notification(idler, 1500, seat), &idL, 0);
   wl_display_roundtrip(wl);
 
-  P at = {0, 0}, lead, tail; demoStart = now(); if (!cursor(&at)) die("cannot read the cursor position from Hyprland");
-  lead = tail = at;
+  P at = {0, 0}; demoStart = now(); if (!cursor(&at)) die("cannot read the cursor position from Hyprland");
+  Sim sim = {.head = at, .tail = at};
   int ev = hypr(".socket2.sock"), fs = fullscreen(), moving = 1; double last = now(), check = 0, look = 0, seen = 0, show = 0;
   while (!stop && !(demo && now() - demoStart > demo)) {
     double n = now(); int ready = 0;
@@ -274,13 +330,11 @@ int main(int argc, char **argv) {
       if (o->s && (hide || o->dead)) unmap(o);
       if (!o->s && !hide) { map(o); moving = 1; }
     }
-    if (hide) { show = 0; lead = tail = at; moving = 0; }   // no surface at all, so games and videos keep the direct path to the screen
+    if (hide) { show = 0; sim = (Sim){.head = at, .tail = at}; moving = 0; }   // no surface at all, so games and videos keep the direct path to the screen
     else if (moving && ready) {
-      double dt = fmin(n - last, .05), a = 1 - exp(-LEAD_SPEED * dt), b = 1 - exp(-TAIL_SPEED * dt); last = n;
+      double dt = fmin(n - last, .05); last = n; int still = step(&sim, at, dt);
       show = want ? fmin(1, show + dt * 6) : fmax(0, show - dt * 4);
-      lead.x += (at.x - lead.x) * a; lead.y += (at.y - lead.y) * a; tail.x += (lead.x - tail.x) * b; tail.y += (lead.y - tail.y) * b;
-      int still = hypot(at.x - lead.x, at.y - lead.y) < .05 && hypot(at.x - tail.x, at.y - tail.y) < .05; if (still) lead = tail = at;
-      int again = 0; for (Out *o = outs; o; o = o->next) if (o->s && !(o->ready && draw(o, lead, tail, show * show * (3 - 2 * show)))) again = 1;
+      int again = 0; for (Out *o = outs; o; o = o->next) if (o->s && !(o->ready && draw(o, headBlob(&sim), tailBlob(&sim), show * show * (3 - 2 * show)))) again = 1;
       moving = !still || again || show != want;
     }
     while (wl_display_prepare_read(wl)) wl_display_dispatch_pending(wl);
