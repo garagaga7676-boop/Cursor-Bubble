@@ -13,6 +13,8 @@ moves, and over a fullscreen game it does not show at all.
 
 Needs Hyprland (written and tested on 0.57), a C compiler, `make`, `pkg-config`, `wayland` and `wayland-protocols`.
 
+    git clone https://github.com/garagaga7676-boop/Cursor-Bubble.git
+    cd Cursor-Bubble
     make install        # builds it and copies it to ~/.local/bin
 
 Start it with Hyprland, in `hyprland.lua`:
@@ -34,3 +36,4 @@ gravity, how long the tail circles, and more. After a change:
 - `config.h`: all settings
 - `cursor-bubble.c`: physics, drawing, Hyprland and Wayland parts, in that order
 - `protocols/`: the layer-shell protocol by Drew DeVault, under its own license (see the file)
+- `LICENSE`: MIT, for everything except `protocols/`
